@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { readSettings, saveSettings, setupComplete, settingsFile } from './lib/settings.mjs';
 import {
   SCHEMA,
@@ -76,7 +77,9 @@ const ROOT = (() => {
   // 作为 DSH 插件安装后，包会被放进 profile 的 node_modules，
   // 那时应该用 PMF_ROOT 指向用户自己的工作目录。
   if (process.env.PMF_ROOT) return path.resolve(process.env.PMF_ROOT);
-  return path.resolve(new URL('../..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  // 必须用 fileURLToPath：URL.pathname 在 Windows 上会带盘符前的斜杠，
+  // 且不解码 %20——装在「C:\Program Files\...」或中文路径下会直接找不到包。
+  return path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 })();
 
 /* ===================== 参数解析 ===================== */
@@ -261,7 +264,9 @@ function openState(dirArg) {
   const dir = dirArg || resolveDir();
   const kind = detectKind(dir);
   if (!kind) {
-    sayErr(`✗ ${dir} 下既没有 project.json 也没有 req.json（先用 pmw init）`, 2);
+    // 用 fail（而不是 sayErr 后继续）：以前这里会先打一行错、再抛一次错，
+    // 而且 sayErr 的 code 参数会被拼进消息里，用户看到末尾多了个「2」。
+    fail(`✗ ${dir} 下既没有 project.json 也没有 req.json（先用 pmw init）`, 2);
   }
   migrateLegacyDirs(dir);
   return { dir, kind, state: load(dir, kind) };
@@ -780,22 +785,41 @@ function renderStatus(dir, state, withDiagram = true) {
   return s;
 }
 
-function cmdStatus() {
+async function cmdStatus() {
   const { dir, state } = openState();
   const s = summarize(dir, state);
   const changes = changesSinceAI(state);
+  // 被指正记录：待沉淀的 + 最近的几条，模型每次看状态都该被提醒一遍
+  const L = await import(new URL('./lib/lessons.mjs', import.meta.url).href);
+  const pendingLessons = L.pendingLessonCount(dir);
+  const recentLessons = L.listLessons(dir, { all: true, limit: 5 });
   // 模型每次看状态都该知道「我不在的时候谁动过什么」
   if (F.ack) {
     state.aiSeenAt = new Date().toISOString();
     save(dir, state);
   }
   if (JSON_MODE) {
-    jsonOut.result = { ...s, dir, allProjects: listProjects(), changes, rev: state.rev || 0, lastBy: state.lastBy || null };
+    jsonOut.result = {
+      ...s,
+      dir,
+      allProjects: listProjects(),
+      changes,
+      rev: state.rev || 0,
+      lastBy: state.lastBy || null,
+      lessons: { pending: pendingLessons, recent: recentLessons },
+    };
     jsonOut.mermaid = toMermaid(state);
     jsonOut.taskMermaid = toTaskMermaid(state);
     return;
   }
   renderStatus(dir, state, !F.noflow);
+  if (pendingLessons) {
+    say(`\n${C.y(`⚠ ${pendingLessons} 条被指正记录还没沉淀进知识库`)}${C.dim('（pmw note sync 或 pmw lesson to-kb）')}`);
+  }
+  if (recentLessons.length) {
+    say(`\n${C.dim('最近被指正过：')}`);
+    for (const it of recentLessons) say(`  ${C.dim('·')} ${it.wrongKind}：${it.what.slice(0, 50)} ${C.dim('→')} ${it.right.slice(0, 60)}`);
+  }
   if (changes.total) {
     const userCount = changes.byUser;
     say(
@@ -1019,7 +1043,8 @@ function cmdGoto() {
   const target = need(argv._[1], '请给阶段 key，例如 pmw goto P3_MASTER_PRD');
   const list = stagesOf(state.kind);
   if (!list.some((s) => s.key === target)) {
-    sayErr(`✗ 未知阶段 ${target}。可选：${list.map((s) => s.key).join(' / ')}`, 2);
+    // 以前是 sayErr 后继续执行：错写一个阶段名会被照样写进状态（后面的 save 照跑）
+    fail(`✗ 未知阶段 ${target}。可选：${list.map((s) => s.key).join(' / ')}`, 2);
   }
   const from = state.stage;
   state.stage = target;
@@ -1137,9 +1162,10 @@ function cmdUnblock() {
 const TASK_STATUS_LABEL = { todo: '待办', doing: '进行中', done: '已完成', blocked: '卡住' };
 const TASK_STATUS_ICON = { todo: '○', doing: '▶', done: '✓', blocked: '✗' };
 
-function taskLine(t, showStage = false) {
+function taskLine(t, showStage = false, kind = 'project') {
   const icon = TASK_STATUS_ICON[t.status] || '○';
-  const stageTag = showStage ? `${C.dim(`[${stageOf('project', t.stage).icon}]`)} ` : '';
+  // 阶段图标要按这个工作区自己的主线取（小需求是 ①…⑨，大需求才是 P1…P10）
+  const stageTag = showStage ? `${C.dim(`[${stageOf(kind, t.stage).icon}]`)} ` : '';
   const who = t.who ? C.dim(` @${t.who}`) : '';
   const branch = t.branch ? C.c(` ⟂${t.branch}`) : '';
   const note = t.note ? C.dim(` — ${t.note}`) : '';
@@ -1174,7 +1200,7 @@ function cmdTask() {
       const st = stageOf(state.kind, sk);
       const done = items.filter((t) => t.status === 'done').length;
       say(`\n${C.b(`${st.icon} ${st.name}`)} ${C.dim(`(${done}/${items.length})`)}`);
-      for (const t of items) say(`  ${taskLine(t)}`);
+      for (const t of items) say(`  ${taskLine(t, false, state.kind)}`);
     }
     say(`\n${C.dim(`共 ${list.length} 条`)}`);
     jsonOut.result = { action: 'list', total: list.length, tasks: list };
@@ -1257,7 +1283,7 @@ function cmdTask() {
       const done = items.filter((t) => t.status === 'done').length;
       const label = name || '（未分分支）';
       say(`\n${C.b(label)} ${C.dim(`(${done}/${items.length})`)}`);
-      for (const t of items) say(`  ${taskLine(t, true)}`);
+      for (const t of items) say(`  ${taskLine(t, true, state.kind)}`);
       out.push({ branch: name || null, total: items.length, done, tasks: items });
     }
     jsonOut.result = { action: 'branches', branches: out };
@@ -1313,6 +1339,7 @@ function cmdReview() {
       source: F.source || 'dev-review',
       at: new Date().toISOString(),
       answer: null,
+      ...(F.note ? { note: F.note } : {}),
     });
     log(state, 'review:add', `#${id} ${text}`);
     save(dir, state);
@@ -1473,8 +1500,8 @@ function cmdSplit() {
     if (!found.some((f) => f.id === id)) found.push({ id, title });
   }
   if (!found.length) {
-    fail('✗ 总 PRD 第 4 节里没找到 MOD-xx 行。表格格式应为：');
-    sayErr('  | MOD-01 | 预算台账 | 一句话职责 | 依赖 |', 1);
+    // 用法示例直接拼进错误里：sayErr 的第二个参数是「退出码」，传进去会被打印成多余的字
+    fail('✗ 总 PRD 第 4 节里没找到 MOD-xx 行。表格格式应为：\n  | MOD-01 | 预算台账 | 一句话职责 | 依赖 |');
   }
   state.modules = state.modules || [];
   let added = 0;
@@ -1675,7 +1702,7 @@ function cmdCheck() {
 
 /* ===================== 命令：sync-docs（生成索引与清单） ===================== */
 function syncDocs(dir, state) {
-  if (state.kind !== 'project') return;
+  if (state.kind !== 'project') return null;
   const lines = [];
   lines.push(`# ${state.title}：父子需求索引`);
   lines.push('');
@@ -1707,13 +1734,27 @@ function syncDocs(dir, state) {
   }
   lines.push('');
   fs.mkdirSync(path.join(dir, 'modules'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'modules/index.md'), `${lines.join('\n')}\n`, 'utf8');
+  const outFile = path.join(dir, 'modules/index.md');
+  fs.writeFileSync(outFile, `${lines.join('\n')}\n`, 'utf8');
+  return { path: outFile, modules: (state.modules || []).length, subs: (state.subs || []).length };
 }
 
 function cmdSyncDocs() {
   const { dir, state } = openState();
-  syncDocs(dir, state);
+  const written = syncDocs(dir, state);
+  if (!written) {
+    // 小需求没有模块/子需求，本来就没有 index 可刷——这不是失败，要说清楚
+    say(`${C.dim('小需求没有模块索引，跳过 sync-docs')}`);
+    jsonOut.result = { action: 'sync-docs', skipped: true, reason: 'req 没有 modules/ 索引' };
+    return;
+  }
   say(`${C.g('✓')} 已刷新 modules/index.md`);
+  jsonOut.result = {
+    action: 'sync-docs',
+    path: written.path,
+    modules: written.modules,
+    subs: written.subs,
+  };
 }
 
 /* ===================== 命令：digest（Word/文本 → Markdown） ===================== */
@@ -1931,7 +1972,7 @@ async function cmdDoc() {
   const src = need(argv._[1] || F.src, '请给 Markdown 路径');
   const srcAbs = path.isAbsolute(src) ? src : path.join(process.cwd(), src);
   if (!fs.existsSync(srcAbs)) {
-    sayErr(`✗ 找不到 ${srcAbs}`, 2);
+    fail(`✗ 找不到 ${srcAbs}`, 2);
   }
   const outFlag = F.out || argv._[2];
   const outAbs = outFlag
@@ -2356,15 +2397,37 @@ async function cmdGuide() {
     jsonOut.result = { action: 'show', key: want, title: g.title, body: g.body, kb };
     return;
   }
-  const { state } = openState();
+  const { dir, state } = openState();
   const st = stageOf(state.kind, state.stage);
   const g = guideOf(st.key);
   say(`## ${st.icon} ${st.name} —— ${g.title}`);
   say('');
   say(g.body);
+  const lessons = await printLessonReminder(dir);
   const kb = F['no-kb'] ? null : await recallForStage(st.key);
   printKbNotes(kb);
-  jsonOut.result = { action: 'show', key: st.key, name: st.name, title: g.title, body: g.body, kb };
+  jsonOut.result = { action: 'show', key: st.key, name: st.name, title: g.title, body: g.body, kb, lessons };
+}
+
+/**
+ * 指引末尾带上「以前被指正过什么」。
+ * 为什么放在 guide 里：写 PRD / 拆模块 / 做 demo 之前模型一定会跑 guide，
+ * 这是最自然的一次「先看看自己以前在这类活上栽在哪」的机会。
+ */
+async function printLessonReminder(dir) {
+  try {
+    const L = await import(new URL('./lib/lessons.mjs', import.meta.url).href);
+    const items = L.listLessons(dir, { all: true, limit: 6 });
+    if (!items.length) return [];
+    say('');
+    say(`---`);
+    say(L.promptBlock(items, { limit: 6 }));
+    const pending = L.pendingLessonCount(dir);
+    if (pending) say(`\n${C.y(`（其中 ${pending} 条还没沉淀进知识库：pmw note sync）`)}`);
+    return items.map((x) => ({ id: x.id, what: x.what, right: x.right, wrongKind: x.wrongKind, check: x.check }));
+  } catch {
+    return [];
+  }
 }
 
 /* ===================== help ===================== */
@@ -2424,9 +2487,29 @@ async function cmdNote() {
       say('  跳过的：');
       for (const s of res.skipped) say(`    ${C.dim('·')} ${s}`);
     }
+
+    // 被指正记录：pending 的才写，写进 60-被指正过/
+    const les = await sync.syncLessons(dir, res.name);
+    if (les.written?.length) {
+      say('');
+      say(`  ${C.g(`✓ ${les.written.length} 条被指正记录已沉淀`)}`);
+      for (const w of les.written) say(`    ${C.c(w.id)} ${w.path}${w.appended ? C.dim('（追加）') : ''}`);
+    }
+    if (les.skipped?.length) {
+      say('');
+      for (const s of les.skipped) say(`    ${C.y('!')} ${s}`);
+    }
     say('');
     say(`在 Obsidian 里搜「${res.name}」就能找到。索引页见 ${C.c('00-索引/需求总览')} 与 ${C.c('00-索引/工作台')}。`);
-    jsonOut.result = { action: 'sync', ok: true, name: res.name, notes: res.notes, skipped: res.skipped };
+    jsonOut.result = {
+      action: 'sync',
+      ok: true,
+      name: res.name,
+      notes: res.notes,
+      skipped: res.skipped,
+      lessons: les.written ?? [],
+      lessonsSkipped: les.skipped ?? [],
+    };
     return;
   }
 
@@ -2461,6 +2544,123 @@ async function cmdNote() {
   }
 
   fail(`✗ 不认识的子命令 ${sub}。可用：status / sync / read / search`);
+}
+
+/* ===================== 命令：lesson（被指正记录）===================== */
+/**
+ * 用户当面纠正 AI 的那一下，先记进工作区（lessons.json），再沉淀进知识库。
+ *
+ * 为什么要单独一条命令，而不是让模型直接 remember 一条经验：
+ *   · 被指正时最该做的是「别狡辩、先记下来」，这一步必须没有门槛——
+ *     知识库连不上也要能记，字段也要固定，否则会写成一堆反思感想。
+ *   · 记完留 pending，等 note sync 时统一提炼成 60-被指正过/ 下的笔记。
+ */
+async function cmdLesson() {
+  const sub = argv._[1] || 'list';
+  const L = await import(new URL('./lib/lessons.mjs', import.meta.url).href);
+  const { dir, state } = openState();
+
+  if (sub === 'add') {
+    // 支持两种写法：带 key 的参数，或第一次「位置参数就是发生了什么」
+    const positional = argv._.slice(2).filter((x) => typeof x === 'string');
+    let what = F.what || '';
+    const rest = positional.slice();
+    if (!what && rest.length) {
+      // 位置参数全并成「发生了什么」，剩下的靠 --right 等给
+      what = rest.join(' ').trim();
+    }
+    const right = F.right || F['do'] || '';
+    if (!what) {
+      fail(
+        '用法：pmw lesson add "用户指出了什么" --right "下次怎么做" [--kind 事实错|判断错|越界了|偏好] [--check "什么情况下适用"]\n' +
+          '  例：pmw lesson add "把「变更时间」当成报价单创建日期" --right "报价单创建日期与变更时间不是一个字段" --kind 事实错',
+        2,
+      );
+    }
+    if (!right) fail('还差 --right：不写「下次怎么做」，这条记录等于没记。', 2);
+    const item = L.addLesson(dir, {
+      what,
+      right,
+      wrongKind: F.kind || F.wrong || '',
+      check: F.check || F.scope || '',
+      scope: F.scope || '',
+      title: F.title || '',
+      source: F.source || 'user',
+      stage: state.stage,
+      by: F.by || who(),
+    });
+    say(`${C.g('✓')} 记下被指正 ${C.b(item.id)}（${item.wrongKind}）`);
+    say(`  ${C.dim('发生时：')}${item.what}`);
+    say(`  ${C.dim('下次做：')}${item.right}`);
+    if (!item.check) say(`  ${C.y('提醒')} 还没写「怎么判断适用」——沉淀进知识库前补上，否则以后容易用错场景。`);
+    say(`  ${C.dim('知识库')} 连上后跑 pmw note sync 就会提炼到 60-被指正过/`);
+    jsonOut.result = { action: 'add', lesson: item, pending: L.pendingLessonCount(dir) };
+    return;
+  }
+
+  if (sub === 'list' || sub === 'ls') {
+    const items = L.listLessons(dir, { all: Boolean(F.all), status: F.status, limit: Number(F.limit) || 0 });
+    if (!items.length) {
+      say(`${C.dim(F.all ? '这个工作区还没有任何被指正记录' : '没有待沉淀的指正记录（--all 看全部）')}`);
+      jsonOut.result = { action: 'list', items: [], pending: L.pendingLessonCount(dir) };
+      return;
+    }
+    say(`${C.b('被指正记录')} ${C.dim(`（${items.length} 条${F.all ? '' : '待沉淀'}）`)}`);
+    for (const it of items) {
+      const mark = it.status === 'synced' ? C.g('✓ 已沉淀') : C.y('○ 待沉淀');
+      say('');
+      say(`  ${C.b(it.id)} ${mark} ${C.dim(it.at.slice(0, 10))} · ${it.wrongKind}`);
+      say(`    ${it.what}`);
+      if (F.all) {
+        say(`    ${C.dim('→')} ${it.right}`);
+        if (it.note) say(`    ${C.dim('笔记：')}${it.note}`);
+      }
+    }
+    jsonOut.result = { action: 'list', items, pending: L.pendingLessonCount(dir) };
+    return;
+  }
+
+  if (sub === 'drop' || sub === 'rm') {
+    const id = argv._[2];
+    if (!id) fail('用法：pmw lesson drop L001', 2);
+    if (!L.dropLesson(dir, id)) fail(`✗ 没有 ${id} 这条记录`, 2);
+    say(`${C.g('✓')} 已删掉 ${id}`);
+    jsonOut.result = { action: 'drop', id, pending: L.pendingLessonCount(dir) };
+    return;
+  }
+
+  if (sub === 'edit' || sub === 'patch') {
+    const id = argv._[2];
+    if (!id) fail('用法：pmw lesson edit L001 --check "什么情况下适用"', 2);
+    const it = L.patchLesson(dir, id, {
+      what: F.what, right: F.right, check: F.check, scope: F.scope, title: F.title, wrongKind: F.kind,
+    });
+    if (!it) fail(`✗ 没有 ${id} 这条记录`, 2);
+    say(`${C.g('✓')} 已更新 ${id}`);
+    jsonOut.result = { action: 'edit', lesson: it };
+    return;
+  }
+
+  if (sub === 'to-kb' || sub === 'sync') {
+    // 只沉淀被指正记录，不动材料镜像（材料走 pmw note sync）
+    const sync = await import(new URL('../lib/obsidian/sync.js', import.meta.url).href);
+    const { workspaceNoteName } = sync;
+    const name = workspaceNoteName(summarize(dir, state), dir);
+    const les = await sync.syncLessons(dir, name);
+    if (!les.ok) fail(`✗ ${les.error}`);
+    if (!les.written.length && !les.skipped.length) {
+      say(`${C.dim('没有待沉淀的被指正记录。')}`);
+      jsonOut.result = { action: 'to-kb', written: [] };
+      return;
+    }
+    say(`${C.g(`✓ ${les.written.length} 条`)} 已沉淀到 ${C.c('60-被指正过/')}`);
+    for (const w of les.written) say(`  ${C.c(w.id)} ${w.path}${w.appended ? C.dim('（追加）') : ''}`);
+    for (const s of les.skipped) say(`  ${C.y('!')} ${s}`);
+    jsonOut.result = { action: 'to-kb', written: les.written, skipped: les.skipped };
+    return;
+  }
+
+  fail(`✗ 不认识的子命令 ${sub}。可用：add / list / edit / drop / to-kb`, 2);
 }
 
 /* ============================ 研效通 ============================ */
@@ -3128,6 +3328,12 @@ function help() {
   P('pmw pdf read <file.pdf> [--pages 1-5]', 'PDF 转 Markdown（合同、外发文档、扫描件以外的都行）');
   P('pmw pdf make <file.md> [--out x.pdf]', 'Markdown → PDF（给主管看、外发用）');
   P('pmw doc <md> [--pdf]', 'Markdown → Word，加 --pdf 顺手出一份');
+  say(`\n${C.b('被指正（最高优先级的记忆）')}`);
+  P('pmw lesson add "用户指出了什么" --right "下次怎么做"', '记一条被指正（--kind 事实错|判断错|越界了|偏好，--check 适用条件）');
+  P('pmw lesson list [--all]', '看还没沉淀 / 全部的指正记录');
+  P('pmw lesson edit L001 --check "..."', '补字段（多半是补「怎么判断适用」）');
+  P('pmw lesson to-kb', '把待沉淀的写进 Obsidian 的 60-被指正过/');
+  P('pmw lesson drop L001', '删掉一条（记错了或不该记）');
   say(`\n${C.b('公司系统清单')}`);
   P('pmw sys list', '看有哪些系统、各环境地址（账号默认遮住）');
   P('pmw sys show <key> [--reveal]', '看某个系统的地址和账号');
@@ -4292,7 +4498,10 @@ function rerouteProposals(dir, state) {
   }
 
   if (state.kind === 'project' && (state.subs || []).length && ['P5_MODULE_PRD', 'P6_DEMO', 'P7_PUBLISH'].includes(state.stage)) {
-    const noPrd = (state.subs || []).filter((x) => !fs.existsSync(path.join(dir, 'modules', x.module || '', 'subs', x.id, 'prd.md')));
+    // 子需求 PRD 的位置以 state.subs[].path 为准（和门禁 subPrds 同一套判断），
+    // 不要在这里手拼 modules/<module>/subs/<id>，否则目录约定一变就误报。
+    const subPrdRel = (x) => (x.path ? path.join(x.path, 'prd.md') : path.join('modules', x.module || '', 'subs', x.id, 'prd.md'));
+    const noPrd = (state.subs || []).filter((x) => !fs.existsSync(path.join(dir, subPrdRel(x))));
     if (noPrd.length === (state.subs || []).length) {
       out.push({
         kind: 'goto',
@@ -4486,6 +4695,7 @@ const table = {
   history: cmdHistory,
   where: cmdWhere,
   note: cmdNote,
+  lesson: cmdLesson,
   xlsx: cmdXlsx,
   pdf: cmdPdf,
   export: cmdExport,
@@ -4519,11 +4729,15 @@ try {
   await fn();
   flushJson(0);
 } catch (e) {
+  // 注意：flushJson 只在 --json 模式下退出；非 JSON 模式它什么都不做，
+  // 所以这里必须显式设置退出码，否则报错后 shell 看到的是 exit 0。
+  // 另外原来 ENOENT 分支没有 else，报错会打印两遍并继续往下跑。
   if (e && e.code === 'ENOENT') {
     sayErr(`✗ 找不到文件/目录：${e.path || e.message}`);
-    flushJson(1);
+  } else {
+    sayErr(`✗ ${e?.message ?? e}`);
   }
-  sayErr(`✗ ${e.message}`);
   flushJson(1);
+  process.exitCode = 1;
 }
 void execFileSync;

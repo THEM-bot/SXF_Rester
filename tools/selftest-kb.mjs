@@ -10,11 +10,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { clientFromEnv } from "../lib/obsidian/client.js";
 import { KB_DIRS, buildNote, parseFrontmatter, summarizeText, safeName, QUERY_FIELDS } from "../lib/obsidian/kb.js";
-import { syncWorkspace, collectWorkspace, workspaceNoteName, forgetWorkspace } from "../lib/obsidian/sync.js";
+import { syncWorkspace, collectWorkspace, workspaceNoteName, forgetWorkspace, syncLessons as syncWorkspaceLessons } from "../lib/obsidian/sync.js";
 
-const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PMW = path.join(HERE, "pmw.mjs");
 const TMP_ROOT = path.join(HERE, "..", ".selftest-kb");
 
@@ -173,6 +174,42 @@ ok("经验笔记挂了需求链接", expBack.includes(`[[${name}]]`));
 const expHits = await client.byTag("踩坑").catch(() => []);
 ok("按 tag「踩坑」能找到", expHits.some((f) => f.includes(expTitle)), `${expHits.length} 篇`);
 
+// ---------- 被指正记录：本地记 → 沉淀进 60-被指正过/ ----------
+console.log("\n== 被指正记录的沉淀 ==");
+const lessonMod = await import("../tools/lib/lessons.mjs");
+const lessonWhat = `${marker}：我把变更时间当成了报价单创建日期`;
+const lesson = lessonMod.addLesson(dir, {
+    what: lessonWhat,
+    wrongKind: "事实错",
+    right: "两个字段不是一个：变更时间看变更单，创建日期看报价单",
+    check: "只在按创建日期取数的场景成立",
+    source: "user",
+});
+ok("本地记下来了", lesson.id && lesson.status === "pending", lesson.id);
+const beforeCount = lessonMod.pendingLessonCount(dir);
+ok("沉淀前有 pending", beforeCount >= 1, String(beforeCount));
+
+const sunk = await syncWorkspaceLessons(dir, name);
+ok("沉淀成功", sunk.ok && sunk.written?.length === 1, JSON.stringify(sunk.written ?? sunk.error));
+const corrPath = sunk.written?.[0]?.path;
+if (corrPath) cleanupPaths.push(corrPath);
+ok("落到 60-被指正过/", String(corrPath).startsWith(`${KB_DIRS.corrections}/`), String(corrPath));
+ok("沉淀后不再是 pending", lessonMod.pendingLessonCount(dir) === beforeCount - 1, String(lessonMod.pendingLessonCount(dir)));
+
+const corrTxt = corrPath ? await client.read(corrPath).catch(() => "") : "";
+ok("笔记里有四段", ["当时发生了什么", "我错在哪", "正确做法", "怎么判断适用"].every((s) => corrTxt.includes(`## ${s}`)));
+ok("笔记 type=纠正", parseFrontmatter(corrTxt).type === "纠正", String(parseFrontmatter(corrTxt).type));
+const corrFm = parseFrontmatter(corrTxt);
+for (const f of QUERY_FIELDS.纠正) {
+    ok(`纠正笔记有字段 ${f}`, f in corrFm, JSON.stringify(corrFm[f] ?? null));
+}
+ok("纠正笔记挂在需求下", corrFm.requirement === name, String(corrFm.requirement));
+const corrHits = await client.byTag("纠正").catch(() => []);
+ok("按 tag「纠正」能找到", corrHits.some((f) => String(f).includes("被指正过")), `${corrHits.length} 篇`);
+
+// 工作台索引页要能看见这类笔记
+ok("工作台有「最近被指正过」查询", /最近被指正过/.test(await client.read(`${KB_DIRS.index}/工作台.md`).catch(() => "")));
+
 // ---------- Dataview 字段契约 ----------
 // 查询是字符串，字段名拼错只会静默显示空列。这里断言「查询要的字段，笔记里真写了」。
 console.log("\n== Dataview 字段契约 ==");
@@ -212,14 +249,14 @@ console.log("\n== 清理 ==");
 for (const p of cleanupPaths) {
     try { await client.remove(p); } catch { }
 }
-// 总览里那一行也要摘掉，否则留死链
+// 总览页是 Dataview 查询，删掉需求目录后那一行会自己消失（不再手工删表行）
 const forgot = await forgetWorkspace(name);
-ok("forgetWorkspace 摘掉总览行", forgot.ok);
+ok("forgetWorkspace 摘掉需求目录", forgot.ok && forgot.dirRemoved !== false, JSON.stringify(forgot));
 if (!process.argv[2]) fs.rmSync(TMP_ROOT, { recursive: true, force: true });
 const left = await client.read(indexNote).catch(() => null);
 ok("需求目录已删除", left === null);
 const hubLeft = await client.read(`${KB_DIRS.index}/需求总览.md`).catch(() => "");
-ok("总览里没有残留行", !hubLeft.includes(`[[${name}]]`));
+ok("总览页仍是 Dataview 版（没有退回手工表格）", String(hubLeft || "").includes("```dataview"));
 
 console.log(`\n${fail === 0 ? "全部通过 ✓" : `${fail} 项失败 ✗`}  （${pass} 通过 / ${fail} 失败）`);
 process.exit(fail === 0 ? 0 : 1);

@@ -156,6 +156,25 @@ if (registered.skills[0]) {
 }
 registered.commands.length ? ok(`命令 /pmw`) : bad("没注册命令");
 
+/* ---- 回归：工具参数名里不能出现 title ----
+   实测某些 OpenAI 兼容网关（www.deponia.me）收到名为 title 的工具参数会直接挂住，
+   120 秒后 Cloudflare 返回 524，前端表现就是「一直深度求索中」。
+   对照实验：action+title → 524；仅把 title 改名 noteTitle → 200。
+   这个错误极易复现（给任何工具加个 title 参数就会中招），所以钉死检查。 */
+const titleOffenders = registered.tools
+  .filter((t) => t.parameters && Object.prototype.hasOwnProperty.call(t.parameters, "title"))
+  .map((t) => t.name);
+titleOffenders.length === 0
+  ? ok("没有工具用 title 作参数名（会触发网关 524）")
+  : bad("这些工具的参数名叫 title，会让网关挂起 524", titleOffenders.join(", "));
+
+const obsTool = registered.tools.find((t) => t.name === "obsidian");
+if (obsTool) {
+  const pn = Object.keys(obsTool.parameters || {});
+  pn.includes("noteTitle") ? ok("obsidian 用 noteTitle 替代 title") : bad("obsidian 缺 noteTitle 参数");
+  obsTool.description?.includes("noteTitle") ? ok("obsidian 描述里提到了 noteTitle") : bad("obsidian 描述没同步参数名");
+}
+
 const shTool = registered.tools.find((t) => t.name === "sh");
 shTool ? ok("工具 sh（bash 执行）已注册") : bad("没注册 sh 工具");
 if (shTool) {

@@ -3,7 +3,9 @@
  * 这是整个 pm-flow 的"唯一事实来源"，SKILL.md 只负责解释，不重复定义阶段。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 export const SCHEMA = 2;
 
@@ -330,20 +332,225 @@ export function stateFile(dir, kind) {
   return path.join(dir, kind === 'project' ? 'project.json' : 'req.json');
 }
 
+/** 读一个状态文件；不存在返回 null（save 合并时要用，不能抛）。 */
+function readStateFile(file) {
+  try {
+    if (!fs.existsSync(file)) return null;
+    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 export function load(dir, kind) {
   const f = stateFile(dir, kind);
   if (!fs.existsSync(f)) throw new Error(`找不到状态文件：${f}（先用 pmw init 初始化）`);
   const raw = fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
-  return JSON.parse(raw);
+  const state = JSON.parse(raw);
+
+  // schema 以前只写不读：用更新版本的 pm-flow 建的工作区被老版本打开时，
+  // 老版本会安静地按自己的理解改字段，把数据越改越歪。这里至少把它拦下来。
+  const schema = Number(state?.schema ?? 0);
+  if (schema > SCHEMA) {
+    throw new Error(
+      `这个工作区是更新版本的 pm-flow 建的（schema ${schema} > 本机 ${SCHEMA}）：${f}\n` +
+        '请先升级插件，不要用老版本继续写这个目录。',
+    );
+  }
+  if (!schema) state.schema = SCHEMA;
+  return state;
+}
+
+/* ---------------- 写：原子 + 加锁 ---------------- */
+
+/**
+ * 锁文件放系统临时目录、按工作区绝对路径取哈希。
+ * 不放进工作区，是因为工作区是用户自己的目录，多一个 .lock 会碍眼、
+ * 还会被 Obsidian 同步当成内容。
+ */
+function lockFileFor(dir) {
+  const key = crypto.createHash('sha1').update(path.resolve(dir)).digest('hex').slice(0, 16);
+  return path.join(os.tmpdir(), `pm-flow-state-${key}.lock`);
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const t = Date.now();
+    while (Date.now() - t < ms) {
+      /* 兜底自旋 */
+    }
+  }
+}
+
+const LOCK_STALE_MS = 10_000;
+const LOCK_TIMEOUT_MS = 3_000;
+
+/**
+ * 拿一把短锁：面板（/pm-flow/act）和 CLI 是两个进程，同时写同一个工作区时，
+ * 没有锁就会出现「后写的整份覆盖先写的」。
+ * 拿不到锁也不报错——原子写已经能保证文件不会写坏，这里只是尽量不丢更新。
+ */
+function acquireLock(dir) {
+  const f = lockFileFor(dir);
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = fs.openSync(f, 'wx');
+      fs.writeSync(fd, `${process.pid} ${Date.now()}`);
+      fs.closeSync(fd);
+      return () => {
+        try {
+          fs.unlinkSync(f);
+        } catch {
+          /* 已经被别人清掉，无所谓 */
+        }
+      };
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return () => {}; // 临时目录不可写：退化为不加锁
+      try {
+        const st = fs.statSync(f);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(f); // 上一个进程崩了留下的陈旧锁
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() > deadline) return () => {};
+      sleepSync(20 + Math.floor(Math.random() * 30));
+    }
+  }
+}
+
+/** 先写同目录临时文件再 rename：同分区 rename 是原子的，读端不会读到半截 JSON。 */
+function writeFileAtomic(file, body) {
+  const dir = path.dirname(file);
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${Date.now().toString(36)}`);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'w');
+    fs.writeFileSync(fd, body, 'utf8');
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      /* 某些文件系统不支持 fsync，忽略 */
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      if (fd !== null) fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    // rename 在个别环境（如被杀软短暂占用）会 EPERM：退回直写，别把主流程搞死
+    fs.writeFileSync(file, body, 'utf8');
+  }
+}
+
+/** 别人在这个工作区里新加的任务 / 评审 / 历史，并回来——它们是新增，不是修改。 */
+function mergeAdditive(state, disk) {
+  let merged = 0;
+  let renumbered = 0;
+  const sameItem = (a, b) => String(a?.at ?? '') === String(b?.at ?? '') && String(a?.title ?? a?.text ?? '') === String(b?.title ?? b?.text ?? '');
+
+  const unionTasks = () => {
+    const list = Array.isArray(state.tasks) ? state.tasks : (state.tasks = []);
+    const seen = new Map(list.map((x) => [String(x?.id ?? ''), x]));
+    for (const item of Array.isArray(disk.tasks) ? disk.tasks : []) {
+      const id = String(item?.id ?? '');
+      const hit = id ? seen.get(id) : null;
+      if (hit && sameItem(hit, item)) continue;
+      if (hit) {
+        // 两个进程同时分配到了同一个 T0xx：内容不同就说明是两条不同的活，给它换一个新号，别丢。
+        const fresh = { ...item, id: nextTaskId(state) };
+        list.push(fresh);
+        seen.set(String(fresh.id), fresh);
+        renumbered += 1;
+        continue;
+      }
+      list.push(item);
+      seen.set(id, item);
+      merged += 1;
+    }
+  };
+
+  const unionReviews = () => {
+    const list = Array.isArray(state.reviews) ? state.reviews : (state.reviews = []);
+    const seen = new Map(list.map((x) => [String(x?.id ?? ''), x]));
+    let max = 0;
+    for (const r of list) {
+      const n = Number(r?.id);
+      if (Number.isFinite(n)) max = Math.max(max, n);
+    }
+    for (const item of Array.isArray(disk.reviews) ? disk.reviews : []) {
+      const id = String(item?.id ?? '');
+      const hit = id ? seen.get(id) : null;
+      if (hit && sameItem(hit, item)) continue;
+      if (hit) {
+        max += 1;
+        const fresh = { ...item, id: max };
+        list.push(fresh);
+        seen.set(String(fresh.id), fresh);
+        renumbered += 1;
+        continue;
+      }
+      list.push(item);
+      seen.set(id, item);
+      merged += 1;
+    }
+  };
+
+  unionTasks();
+  unionReviews();
+
+  // 历史是流水，按键去重后补上缺的（谁先谁后不重要，at 里有时间）
+  const hist = Array.isArray(state.history) ? state.history : (state.history = []);
+  const seenH = new Set(hist.map((h) => `${h?.at}|${h?.action}|${h?.note}|${h?.by}`));
+  for (const h of Array.isArray(disk.history) ? disk.history : []) {
+    const k = `${h?.at}|${h?.action}|${h?.note}|${h?.by}`;
+    if (seenH.has(k)) continue;
+    hist.push(h);
+    seenH.add(k);
+  }
+  hist.sort((a, b) => String(a?.at || '').localeCompare(String(b?.at || '')));
+
+  if (merged || renumbered) {
+    state.warnings = Array.isArray(state.warnings) ? state.warnings : [];
+    const bits = [];
+    if (merged) bits.push(`合并了 ${merged} 条别处新增的记录`);
+    if (renumbered) bits.push(`有 ${renumbered} 条撞了编号、已重新分配`);
+    state.warnings.push(`本进程读取之后，面板或另一个 CLI 也改过这个工作区：${bits.join('，')}。`);
+  }
 }
 
 export function save(dir, state) {
-  const kind = state && state.kind;
   if (!state || typeof state !== 'object') {
     throw new Error('内部错误：要保存的状态为空');
   }
-  state.updatedAt = new Date().toISOString();
-  fs.writeFileSync(stateFile(dir, kind || 'req'), `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  const kind = state.kind || 'req';
+  const file = stateFile(dir, kind);
+  const release = acquireLock(dir);
+  try {
+    const disk = readStateFile(file);
+    if (disk && disk.schema === state.schema && disk.kind === state.kind) mergeAdditive(state, disk);
+    // rev 只增不减：命令里的 log() 已经 +1，这里只保证不会比磁盘上的旧
+    state.schema = SCHEMA;
+    state.rev = Math.max(Number(state.rev) || 0, Number(disk?.rev) || 0);
+    state.updatedAt = new Date().toISOString();
+    writeFileAtomic(file, `${JSON.stringify(state, null, 2)}\n`);
+  } finally {
+    release();
+  }
   return state;
 }
 
@@ -514,14 +721,22 @@ export function seedTasks(state, stageKey) {
   return added;
 }
 
-function nextTaskId(state) {
+/** 找下一个没被占用的任务编号。手工改过文件、或两份状态合并后可能有空洞，所以查重而不是只看 max。 */
+export function nextTaskId(state) {
   state.tasks = state.tasks || [];
+  const used = new Set(state.tasks.map((t) => String(t?.id ?? '')));
   let max = 0;
   for (const t of state.tasks) {
     const m = /^T(\d+)$/.exec(t.id || '');
     if (m) max = Math.max(max, Number(m[1]));
   }
-  return `T${String(max + 1).padStart(3, '0')}`;
+  let n = max + 1;
+  let id = `T${String(n).padStart(3, '0')}`;
+  while (used.has(id)) {
+    n += 1;
+    id = `T${String(n).padStart(3, '0')}`;
+  }
+  return id;
 }
 
 export function addTask(state, { stage, title, who = '我', branch = null, branchKind = null, from = 'ai', note = '' }) {

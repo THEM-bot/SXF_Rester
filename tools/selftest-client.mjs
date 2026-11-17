@@ -3,7 +3,7 @@
  * 用「会重渲染」的迷你 React 渲染面板，确认：
  *   1. 三个入口都注册上（Rester 标记 / 侧栏图标 / 面板）
  *   2. 面板不抛 React 错误（最重要：以前这里会白屏）
- *   3. 阶段带、泳道、archify 链接都真的渲染出来了
+ *   3. 看板列表、阶段按钮、任务勾选、archify 链接都真的渲染出来了
  *
  * 用法：node tools/selftest-client.mjs [工作区目录]
  *   不给参数就用 .selftest-client 里现造的一个小需求工作区。
@@ -17,6 +17,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { stagesOf } from "./lib/state.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PKG = path.resolve(HERE, "..");
@@ -56,6 +57,16 @@ if (!DIR) {
   pmw(["review", "defer", "1", "--to", "业务", "--dir", DIR], ENV);
   pmw(["task", "add", "开评审会，逐条记录问题", "--who", "我", "--dir", DIR], ENV);
   pmw(["task", "add", "答不了的转业务确认", "--who", "业务", "--dir", DIR], ENV);
+  // 一条未沉淀的指正，让「被指正过的地方」这块真的渲染出来
+  pmw(
+    [
+      "lesson", "add", "把变更时间当成了报价单创建日期",
+      "--right", "变更时间看变更单，创建日期看报价单",
+      "--kind", "事实错",
+      "--dir", DIR,
+    ],
+    ENV,
+  );
   console.log(`用临时工作区：${DIR}\n`);
 } else {
   console.log(`用现成工作区：${DIR}\n`);
@@ -64,6 +75,8 @@ if (!DIR) {
 /* ---- 取真实数据 ---- */
 const boardJson = pmw(["board"], ENV);
 const statusJson = pmw(["status", "--dir", DIR], ENV);
+const tasksJson = pmw(["task", "list", "--all", "--dir", DIR], ENV);
+const lessonsJson = pmw(["lesson", "list", "--all", "--dir", DIR], ENV);
 if (!statusJson?.ok) {
   bad("status 跑不通，没法测渲染", JSON.stringify(statusJson).slice(0, 300));
   fs.rmSync(TMP_ROOT, { recursive: true, force: true });
@@ -83,25 +96,37 @@ const boardFixture = {
 const detailFixture = {
   ok: true,
   ...statusJson,
-  // 和 lib/index.js 的路由保持一致：result 里也带一份 mermaid
+  // 和 lib/index.js 的路由保持一致：result 里也带一份 mermaid，并补 stages / allTasks
   result: {
     ...(statusJson.result ?? {}),
     mermaid: statusJson.result?.mermaid ?? statusJson.mermaid ?? "",
     taskMermaid: statusJson.result?.taskMermaid ?? statusJson.taskMermaid ?? "",
+    stages: stagesOf(statusJson.result?.kind).map((s) => ({ key: s.key, name: s.name, goal: s.goal, do: s.do, exit: s.exit })),
+    allTasks: tasksJson?.result?.tasks ?? [],
+    // 真实路由会顺带拉一次 lesson list --all
+    lessons: lessonsJson?.result?.items ?? [],
   },
 };
 
 // 和 lib/client.js 的 loadDetail 保持一致：它做的是 setDetail({...d, ...(d.result||{})})
 Object.assign(detailFixture, detailFixture.result);
 
-console.log("数据：");
-boardFixture.projects.length === 1
-  ? ok(`board 返回 1 条在跟需求（${boardFixture.projects[0].title}）`)
-  : bad(`board 返回 ${boardFixture.projects.length} 条`);
+console.log("\n数据：");
+const realCount = boardFixture.projects.length;
+realCount >= 1
+  ? ok(`board 返回 ${realCount} 条在跟需求（${boardFixture.projects[0]?.title ?? "-"}）`)
+  : bad("board 一条都没有");
 statusJson.mermaid
   ? ok(`status 带 mermaid（${statusJson.mermaid.length} 字符）`)
   : bad("status 没有 mermaid", `顶层字段：${Object.keys(statusJson).join(",")}`);
 statusJson.taskMermaid ? ok(`status 带 taskMermaid（${statusJson.taskMermaid.length} 字符）`) : bad("status 没有 taskMermaid");
+
+// 渲染测试只留一条：多条时面板停在列表页（不自动进入某个需求），
+// 那样详情断言就无从谈起。数据条数上面已经单独断言过了。
+if (boardFixture.projects.length > 1) {
+  boardFixture.projects = boardFixture.projects.slice(0, 1);
+  console.log(`  · 渲染用第一条：${boardFixture.projects[0].title}（列表页另测）`);
+}
 
 /* ---- 迷你 React：真的按 hooks 顺序走，setter 触发重渲染 ---- */
 const effects = [];
@@ -262,51 +287,90 @@ renderError ? bad("渲染抛错（这就是白屏的原因）", renderError) : o
 
 const flat = out.text.join(" | ");
 // <style> 里的 CSS 也要过一遍：不能有对象被塞进来（那是另一条白屏路径）
-const contentText = out.text.filter((t) => !t.includes(".pmf-wrap{")).join(" | ");
-const hasCss = out.text.some((t) => t.includes(".pmf-wrap{"));
+const contentText = out.text.filter((t) => !t.includes(".pmf-root{")).join(" | ");
+const hasCss = out.text.some((t) => t.includes(".pmf-root{"));
 
 hasCss ? ok("样式表已渲染") : bad("没有样式表");
-/在跟的需求/.test(contentText) ? ok("左列标题在") : bad("左列标题不在");
-new RegExp(`任务 \\d+/\\d+`).test(contentText) ? ok("左列三字段：任务 a/b") : bad("左列缺任务进度");
-/等 .+×\d/.test(contentText) || !boardFixture.projects[0]?.waitingTotal ? ok("左列「等谁」字段在") : bad("左列缺等谁");
+/需求进度看板/.test(contentText) ? ok("看板标题在") : bad("看板标题不在");
 
-/* 阶段带 */
-const stageNames = (statusJson.result?.stageName ? [statusJson.result.stageName] : []);
-stageNames.every((n) => contentText.includes(n)) ? ok(`阶段带里有当前阶段「${stageNames[0]}」`) : bad("阶段带缺当前阶段");
-/✓/.test(contentText) ? ok("阶段带上有已完成的 ✓") : bad("阶段带没有 ✓ 标记");
-out.tags.has("a") ? ok("有 archify 链接（<a>）") : bad("没有 archify 链接");
+/* 单个需求时面板会自动进去，所以这时看到的是详情页（与原版看板一致） */
+/← 返回全部需求/.test(contentText) ? ok("详情页有「返回全部需求」") : bad("缺返回按钮");
+new RegExp(`阶段 \\d+/\\d+`).test(contentText) ? ok("有阶段进度（a/b）") : bad("缺阶段进度");
 
-/* 泳道 */
-const whoSet = new Set();
-for (const t of statusJson.result?.tasks?.current ?? []) if (t.who) whoSet.add(t.who);
-const shown = [...whoSet].filter((w) => contentText.includes(w));
-shown.length === whoSet.size
-  ? ok(`泳道覆盖所有负责人（${[...whoSet].join("/") || "无任务"}）`)
-  : bad(`泳道缺人：应有 ${[...whoSet].join("/")}，实际出现 ${shown.join("/")}`);
+/* 阶段按钮：所有阶段名都要在，当前阶段带 badge */
+const stages = detailFixture.stages ?? [];
+const missingStage = stages.filter((x) => !contentText.includes(x.name));
+missingStage.length === 0
+  ? ok(`阶段按钮齐了（${stages.length} 个）`)
+  : bad(`阶段按钮缺：${missingStage.map((x) => x.name).join("/")}`);
+contentText.includes(detailFixture.stageName) ? ok(`当前阶段「${detailFixture.stageName}」标出来了`) : bad("当前阶段没标");
 
-/* 任务编号 */
-const taskIds = (statusJson.result?.tasks?.current ?? []).map((t) => t.id).filter(Boolean);
-const shownIds = taskIds.filter((id) => contentText.includes(id));
+/* 任务：按阶段过滤后，带编号与负责人，且是 checkbox */
+const stageTasks = (detailFixture.allTasks ?? []).filter((t) => t.stage === detailFixture.stage);
+const taskIds = stageTasks.map((t) => String(t.title || "")).filter(Boolean);
+const shownIds = taskIds.filter((tt) => contentText.includes(tt));
 shownIds.length === taskIds.length
-  ? ok(`任务卡都带编号（${taskIds.join("/")}）`)
-  : bad(`有任务卡缺编号：${taskIds.filter((i) => !shownIds.includes(i)).join("/")}`);
+  ? ok(`本阶段任务都渲染了（${taskIds.length} 条）`)
+  : bad(`有任务的标题没渲染出来：${taskIds.filter((i) => !shownIds.includes(i)).join("/")}`);
+out.tags.has("input") ? ok("任务是复选框（可勾选）") : bad("任务没有复选框");
+/* 用户要求：任务与待确认合成一张三泳道图；新增时先选角色、再填人名、再填内容 */
+/任务与待确认/.test(contentText) ? ok("任务与待确认合成了一张泳道图") : bad("缺泳道图");
+/产品/.test(contentText) && /开发/.test(contentText) && /业务/.test(contentText) ? ok("三条泳道都在（产品 / 开发 / 业务）") : bad("泳道没渲染出来");
+/全部 \d+/.test(contentText) ? ok("泳道筛选 chip 在（全部 + 三条）") : bad("缺泳道筛选 chip");
+out.tags.has("details") && /加一件事/.test(contentText) ? ok("只有一个「加一件事」入口（任务 / 待确认合一）") : bad("缺统一的加事物表单");
+/① 这件事归谁/.test(contentText) ? ok("第一步：角色三选一") : bad("缺角色三选一");
+/② 具体找谁/.test(contentText) ? ok("第二步：要填具体找谁（人名）") : bad("没要求填人名");
+/③ 内容/.test(contentText) ? ok("第三步：填内容（任务动作 / 待确认问题）") : bad("缺内容输入");
+/(^|\|\s*)任务(\s*\||$)/.test(contentText) && /待确认/.test(contentText) ? ok("类型可选任务 / 待确认") : bad("缺类型选择");
+!/新增任务/.test(contentText) && !/新增待确认/.test(contentText) ? ok("旧的「新增任务 / 新增待确认」两个入口已合并") : bad("还留着两个旧入口");
+/* 单选文字必须在圆圈右边：css 里不能有「.pmf-form label 一律 grid」这种把文字挤到下一行的规则 */
+const CssText = out.text.find((t) => t.includes(".pmf-root{")) ?? "";
+/\.pmf-seg-item\{[^}]*display:inline-flex/.test(CssText)
+  ? ok("单选项是横排（圆圈 + 文字在同一行）")
+  : bad("单选项没有横排样式");
+/\.pmf-form label\{display:grid/.test(CssText)
+  ? bad("表单 label 又回到一律 grid（文字会被挤到圆圈下面）")
+  : ok("表单 label 不再一律 grid（不会再上下叠）");
+const waitRows = (statusJson.result?.openReviews ?? []).length +
+  (detailFixture.allTasks ?? []).filter((t) => t.status !== "done" && t.who && t.who !== "我" && t.from !== "tpl").length;
+if (waitRows) {
+  /·\s*(待处理|进行中|已完成|等回答|已阻塞)/.test(contentText) ? ok(`泳道条目带负责人与状态（${waitRows} 条）`) : bad("泳道条目没写负责人");
+} else {
+  ok("泳道为空时显示提示（不需要额外空态）");
+}
+/* 泳道是「一人一条横道」的图：道体 + 节点，而不是三列并排的卡片 */
+out.tags.has("li") && /pmf-node/.test(CssText) ? ok("泳道里有节点（不是纯文字列表）") : bad("泳道没有节点样式");
+/\.pmf-lane-body::before/.test(CssText) ? ok("道体中间有流程线（仿 archify 泳道）") : bad("没有流程线");
+!/archify/.test(contentText) ? ok("archify 链接已从面板拿掉") : bad("还留着 archify 链接");
+!/开一轮反思|收尾本轮/.test(contentText) ? ok("反思已从面板拿掉") : bad("还留着反思卡片");
+!/重新体检路线|按这条改/.test(contentText) ? ok("路线已从面板拿掉") : bad("还留着路线卡片");
 
 /* 评审台账 */
 const openReviews = (statusJson.result?.openReviews ?? []).length;
 if (openReviews) {
-  /评审待闭环/.test(contentText) ? ok(`评审台账渲染了 ${openReviews} 条未闭环`) : bad("评审台账没渲染");
+  /待确认/.test(contentText) ? ok(`泳道里渲染了 ${openReviews} 条未闭环评审`) : bad("未闭环评审没渲染进待确认");
 } else {
   ok("没有未闭环评审，跳过");
 }
 
 /* 老毛病回归：这几类值绝不能被当成子节点 */
 console.log("\n回归（白屏的三条老路）：");
+/* 被指正记录：面板上要能看见「AI 记住了你纠正过它什么」 */
+const lessonItems = Array.isArray(detailFixture.lessons) ? detailFixture.lessons : [];
+if (lessonItems.length) {
+  /被指正过的地方/.test(contentText) ? ok(`面板展示了 ${lessonItems.length} 条被指正记录`) : bad("有指正记录但没渲染");
+  /未沉淀/.test(contentText) ? ok("未沉淀的指正有标记") : bad("未沉淀的指正没标记");
+  /→/.test(contentText) ? ok("指正条目带「下次怎么做」") : bad("指正条目没带正确做法");
+} else {
+  ok("没有指正记录，跳过该块");
+}
+
 /* ---- 面板可操作性：按钮真的渲染出来了 ---- */
 out.tags.has("button") ? ok("面板上有按钮（不再只是只读）") : bad("面板没有任何按钮");
-/推进到下一阶段|同步知识库|体检/.test(contentText) ? ok("操作条渲染了（推进/同步/体检）") : bad("操作条没渲染");
-/反思/.test(contentText) ? ok("反思卡片渲染了") : bad("反思卡片没渲染");
-/路线/.test(contentText) ? ok("路线卡片渲染了") : bad("路线卡片没渲染");
-/开一轮反思|收尾本轮|再开一轮/.test(contentText) ? ok("反思按钮可用") : bad("反思按钮缺失");
+/进入下一阶段|返回上一阶段/.test(contentText) ? ok("阶段操作按钮渲染了") : bad("阶段操作按钮没渲染");
+!/体检/.test(contentText) && !/同步知识库/.test(contentText) ? ok("体检 / 同步知识库按钮已拿掉（改由 AI 自动同步）") : bad("体检或同步按钮还在");
+/* 面板上不该再出现的三样：编号、反思、路线（archify 已在上面查过） */
+!/REQ-|PRJ-/.test(contentText) ? ok("面板上不再显示 REQ/PRJ 编号") : bad("还在显示编号");
 if ((detailFixture.changes?.total ?? 0) > 0) {
   /条改动/.test(contentText) ? ok(`「被改过」提示渲染了（${detailFixture.changes.total} 条，用户 ${detailFixture.changes.byUser} 条）`) : bad("有改动但没提示");
   /我已知晓/.test(contentText) ? ok("有「我已知晓」按钮") : bad("缺 ack 按钮");

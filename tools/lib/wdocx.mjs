@@ -29,7 +29,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { imageSize, docxImageType, resolveImagePath, fitImage, parseImageLine } from './images.mjs';
 
 const DOCX = 'docx';
@@ -41,7 +41,8 @@ async function loadDocx() {
     mod = await import(DOCX);
   } catch {
     // 退化：插件安装在 profile 里时，依赖在插件自己的 node_modules
-    const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+    // 用 fileURLToPath（不是 pathname）：路径含空格/中文时 %20 会让这里找不到依赖
+    const here = path.dirname(fileURLToPath(import.meta.url));
     const local = path.join(here, '..', '..', 'node_modules', 'docx', 'dist', 'index.mjs');
     if (!fs.existsSync(local)) {
       throw new Error('缺少 docx 依赖：在插件目录执行 `npm install`（package.json 里已声明）');
