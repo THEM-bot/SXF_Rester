@@ -638,7 +638,7 @@ function cmdInit() {
     dir = path.join(root, finalId);
   }
 
-  if (fs.existsSync(path.join(dir, kind === 'project' ? 'project.json' : 'req.json'))) {
+  if (detectKind(dir)) {
     fail(`✗ 已存在：${dir}`, 2);
   }
   fs.mkdirSync(dir, { recursive: true });
@@ -1085,8 +1085,6 @@ function cmdKind() {
   }
   const fromKind = state.kind;
   const fromStage = state.stage;
-  const oldFile = path.join(dir, fromKind === 'project' ? 'project.json' : 'req.json');
-  const newFile = path.join(dir, target === 'project' ? 'project.json' : 'req.json');
   // 旧主线留下、在新主线里不存在的标准任务（只删还没动过的 tpl 任务，手加的活一条不动）
   const validStages = new Set(stagesOf(target).map((s) => s.key));
   const dropped = [];
@@ -1099,11 +1097,6 @@ function cmdKind() {
   state.stage = stagesOf(target)[0].key;
   log(state, 'kind', `${fromKind}/${fromStage} → ${target}（阶段退回第一段，台账保留）`);
   save(dir, state);
-  try {
-    if (fs.existsSync(oldFile) && path.resolve(oldFile) !== path.resolve(newFile)) fs.rmSync(oldFile);
-  } catch {
-    /* 删不掉也不影响：detectKind 优先认新文件 */
-  }
   say(`${C.y('已切换')} ${fromKind === 'project' ? '大需求' : '小需求'} → ${target === 'project' ? '大需求' : '小需求'}`);
   say(C.dim(`阶段回到「${stagesOf(target)[0].name}」。评审台账、任务、卡点都保留着。`));
   if (dropped.length) say(C.dim(`清掉了 ${dropped.length} 条旧主线的模板任务（没动过的）：${dropped.join('、')}`));
@@ -2908,8 +2901,11 @@ async function cmdYxt() {
 
       say(`准备把 ${todo.length} 条任务推到 ${C.c(reqNo)} 下：`);
       const results = [];
-      for (const t of todo) {
+      for (const { id } of todo) {
+        const t = state.tasks.find((task) => task.id === id);
+        if (!t || t.yxtNo || t.status === 'done') continue;
         say(`  ${C.c(t.id)} ${t.title}`);
+        let created;
         try {
           const res = ops.createTask(root, {
             title: t.title,
@@ -2942,6 +2938,7 @@ async function cmdYxt() {
             results.push({ id: t.id, ok: true, dry: true, body: res.body });
             continue;
           }
+          created = res;
           t.yxtNo = res.taskNo;
           t.yxtId = res.taskId;
           t.pushedAt = new Date().toISOString();
@@ -2949,6 +2946,12 @@ async function cmdYxt() {
           say(`    ${C.g('✓')} ${res.taskNo}`);
           results.push({ id: t.id, ok: true, taskNo: res.taskNo });
         } catch (e) {
+          if (created) {
+            const error = `研效通已创建本地任务 ${t.id} 对应的任务（${created.taskNo || created.taskId || '未返回编号'}），但回写失败：${e.message}。请先核对平台记录再重试。`;
+            results.push({ id: t.id, ok: false, taskNo: created.taskNo, taskId: created.taskId, error });
+            jsonOut.result = { action: 'task.push', req: reqNo, results };
+            fail(error, 1);
+          }
           say(`    ${C.r('✗')} ${e.message}`);
           results.push({ id: t.id, ok: false, error: e.message });
         }
@@ -4732,6 +4735,7 @@ try {
   // 注意：flushJson 只在 --json 模式下退出；非 JSON 模式它什么都不做，
   // 所以这里必须显式设置退出码，否则报错后 shell 看到的是 exit 0。
   // 另外原来 ENOENT 分支没有 else，报错会打印两遍并继续往下跑。
+  if (e?.code === 'STATE_CONFLICT' || e?.code === 'STATE_LOCK_TIMEOUT') jsonOut.code = e.code;
   if (e && e.code === 'ENOENT') {
     sayErr(`✗ 找不到文件/目录：${e.path || e.message}`);
   } else {
