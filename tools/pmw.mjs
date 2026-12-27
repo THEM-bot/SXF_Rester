@@ -2464,10 +2464,11 @@ async function cmdNote() {
     const { dir, state } = openState();
     // 必须用 summarize 之后的视图：stageName / progress / openReviews / tasks 都在里面算
     const view = { ...summarize(dir, state), dir };
+    const overwrite = !F['no-overwrite'];
     say(`同步 ${C.b(view.title)} 到知识库…`);
     const res = await sync.syncWorkspace(dir, view, {
       includeDocx: Boolean(F.docx),
-      overwrite: !F['no-overwrite'],
+      overwrite,
     });
     if (!res.ok) fail(`✗ ${res.error}`);
     say(`  ${C.g(`✓ ${res.notes.length} 篇`)}  ${C.dim(res.name)}`);
@@ -2482,7 +2483,7 @@ async function cmdNote() {
     }
 
     // 被指正记录：pending 的才写，写进 60-被指正过/
-    const les = await sync.syncLessons(dir, res.name);
+    const les = await sync.syncLessons(dir, res.name, { overwrite });
     if (les.written?.length) {
       say('');
       say(`  ${C.g(`✓ ${les.written.length} 条被指正记录已沉淀`)}`);
